@@ -1,0 +1,33 @@
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
+
+from runner import run_code
+
+app = FastAPI(title="Agent Sandbox Runner")
+
+
+class RunRequest(BaseModel):
+    code: str
+    timeout_s: int = Field(default=5, ge=1, le=30)
+    memory_mb: int = Field(default=256, ge=64, le=1024)
+
+
+class RunResponse(BaseModel):
+    stdout: str
+    stderr: str
+    exit_code: int
+    timed_out: bool
+    truncated: bool
+
+
+# Note: this is a normal `def`, not `async def`. FastAPI runs sync endpoints in a
+# threadpool, so the blocking Docker calls don't stall the event loop.
+@app.post("/run", response_model=RunResponse)
+def run(req: RunRequest) -> RunResponse:
+    result = run_code(req.code, timeout_s=req.timeout_s, memory_mb=req.memory_mb)
+    return RunResponse(**result.__dict__)
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"ok": True}
