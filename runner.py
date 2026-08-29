@@ -1,0 +1,92 @@
+"""
+Sandboxed execution of untrusted code in a disposable Docker container.
+
+Every call creates a fresh container, runs one program in it, and destroys it.
+Nothing persists between calls.
+"""
+
+import shutil
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import docker
+import requests.exceptions
+
+IMAGE = "sandbox-python:latest"
+MAX_OUTPUT_BYTES = 64 * 1024  # truncate anything beyond this
+SECCOMP_PROFILE = Path(__file__).parent.joinpath("seccomp/sandbox.json").read_text()
+
+client = docker.from_env()
+
+
+@dataclass
+class Result:
+    stdout: str
+    stderr: str
+    exit_code: int
+    timed_out: bool
+    truncated: bool
+
+
+def run_code(code: str, timeout_s: int = 5, memory_mb: int = 256) -> Result:
+    # The code goes in a host temp dir which we bind-mount read-only.
+    # Passing it as a command-line argument would break on long input.
+    workdir = tempfile.mkdtemp(prefix="sandbox-")
+    Path(workdir, "main.py").write_text(code)
+
+    container = None
+    try:
+        container = client.containers.create(
+            image=IMAGE,
+            command=["python", "/sandbox/main.py"],
+
+            # --- isolation ---
+            network_disabled=True,          # no network at all
+            mem_limit=f"{memory_mb}m",
+            memswap_limit=f"{memory_mb}m",  # must equal mem_limit or swap defeats the cap
+            pids_limit=64,                  # stops fork bombs
+            cpu_quota=50000,                # 0.5 CPU (period defaults to 100000)
+            read_only=True,                 # read-only root filesystem
+            cap_drop=["ALL"],               # drop every Linux capability
+            security_opt=["no-new-privileges", f"seccomp={SECCOMP_PROFILE}"],
+            user="1000:1000",               # non-root
+            init=True,                      # tini as PID 1, reaps zombies
+
+            # one small writable scratch area, in RAM, non-executable
+            tmpfs={"/tmp": "rw,size=32m,noexec,nosuid"},
+
+            # code is mounted read-only so the program can't rewrite itself
+            volumes={workdir: {"bind": "/sandbox", "mode": "ro"}},
+
+            # cap log size at the daemon so an output flood can't OOM the host
+            log_config={"type": "json-file", "config": {"max-size": "1m"}},
+        )
+
+        container.start()
+
+        timed_out = False
+        try:
+            exit_code = container.wait(timeout=timeout_s)["StatusCode"]
+        except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError):
+            # docker-py signals a wait timeout as a connection error. Ugly, but real.
+            timed_out = True
+            exit_code = -1
+            container.kill()
+
+        stdout = container.logs(stdout=True, stderr=False)
+        stderr = container.logs(stdout=False, stderr=True)
+        truncated = len(stdout) > MAX_OUTPUT_BYTES or len(stderr) > MAX_OUTPUT_BYTES
+
+        return Result(
+            stdout=stdout[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"),
+            stderr=stderr[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"),
+            exit_code=exit_code,
+            timed_out=timed_out,
+            truncated=truncated,
+        )
+
+    finally:
+        if container is not None:
+            container.remove(force=True)
+        shutil.rmtree(workdir, ignore_errors=True)

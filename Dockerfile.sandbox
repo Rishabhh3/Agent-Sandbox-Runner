@@ -1,0 +1,11 @@
+FROM python:3.11-slim
+
+# Don't write .pyc files - the root filesystem will be read-only anyway
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+# Never run untrusted code as root, even inside a container.
+RUN useradd --create-home --uid 1000 sandbox
+USER sandbox
+
+WORKDIR /sandbox
