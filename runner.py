@@ -15,10 +15,21 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import docker
+import docker.types
 import requests.exceptions
 
 IMAGE = "sandbox-python:latest"
 MAX_OUTPUT_BYTES = 64 * 1024  # truncate anything beyond this
+TMPFS_MB = 32                 # the only sizeable writable area, /tmp
+
+# Per-process rlimits, a backstop behind the cgroup and tmpfs caps. RLIMIT_NPROC
+# is deliberately absent: it counts every process of the uid, and without
+# user-namespace remapping uid 1000 is shared by all sandboxes (and the host
+# user with that uid), so it would throttle neighbours. pids_limit does that job.
+ULIMITS = [
+    docker.types.Ulimit(name="fsize", soft=TMPFS_MB * 1024 * 1024, hard=TMPFS_MB * 1024 * 1024),
+    docker.types.Ulimit(name="nofile", soft=1024, hard=1024),
+]
 SECCOMP_PROFILE = Path(__file__).parent.joinpath("seccomp/sandbox.json").read_text()
 
 # Request limits, shared by every front end (HTTP API, MCP server) so they
@@ -111,6 +122,7 @@ def _run_in_container(code: str, timeout_s: int, memory_mb: int, clock: _StageCl
             mem_limit=f"{memory_mb}m",
             memswap_limit=f"{memory_mb}m",  # must equal mem_limit or swap defeats the cap
             pids_limit=64,                  # stops fork bombs
+            ulimits=ULIMITS,                # file size and open-file backstops
             cpu_quota=50000,                # 0.5 CPU (period defaults to 100000)
             read_only=True,                 # read-only root filesystem
             cap_drop=["ALL"],               # drop every Linux capability
@@ -119,7 +131,10 @@ def _run_in_container(code: str, timeout_s: int, memory_mb: int, clock: _StageCl
             init=True,                      # tini as PID 1, reaps zombies
 
             # one small writable scratch area, in RAM, non-executable
-            tmpfs={"/tmp": "rw,size=32m,noexec,nosuid"},
+            tmpfs={"/tmp": f"rw,size={TMPFS_MB}m,noexec,nosuid"},
+            # Docker mounts a writable 64 MB /dev/shm by default. multiprocessing
+            # needs it for semaphores, so shrink it rather than remove it.
+            shm_size="1m",
 
             # code is mounted read-only so the program can't rewrite itself
             volumes={workdir: {"bind": "/sandbox", "mode": "ro"}},

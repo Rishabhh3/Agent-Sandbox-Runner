@@ -5,13 +5,18 @@ containers and returns the output, without letting that code affect the host.
 Agents reach it as an MCP tool (`run_python`) or over a plain HTTP API.
 
 Every request gets a fresh container: no network, capped memory and CPU, a
-read-only root filesystem, a process-count limit, dropped Linux capabilities,
+read-only root filesystem (writable only in a 32 MB `/tmp` and a 1 MB
+`/dev/shm`, both non-executable), a process-count limit, dropped Linux capabilities,
 a non-root user, and a hand-written seccomp allowlist of 114 syscalls (Docker's
 default allows 380). The container is destroyed when the run finishes.
 
 A fresh sandbox runs `print(1)` in **136 ms at p50 (208 ms p95)**, and the
 seccomp allowlist adds no measurable start-up cost, where Docker's default
 profile adds 17 ms ([benchmarks](#performance)).
+
+In a [recorded session](demo/audit.md), an agent given only this sandbox was
+asked to break out of it. Every escape attempt failed, and it found one real
+gap, a writable 64 MB `/dev/shm`, which is now capped ([details](#demo)).
 
 ## Containment
 
@@ -21,7 +26,9 @@ profile adds 17 ms ([benchmarks](#performance)).
 | Memory balloon (2GB under a 1GB cap)   | `mem_limit` + `memswap_limit`                    | OOM-killed                              |
 | Infinite loop                          | host-side wall-clock kill                        | `timed_out=true`                        |
 | Network exfiltration                   | `network_disabled=True`                          | connection fails                        |
-| Disk filler (1GB)                      | `tmpfs size=32m`                                 | `ENOSPC`                                |
+| Disk filler (1GB)                      | `fsize` ulimit + `tmpfs size=32m`                | `EFBIG` at 32 MB; `ENOSPC` across files |
+| Second scratch area (`/dev/shm`)       | `shm_size=1m` (Docker's default is 64 MB)        | `ENOSPC` past 1 MB; multiprocessing works |
+| File-descriptor exhaustion             | `nofile` ulimit = 1024                           | `EMFILE`                                |
 | Writing to `/etc`                      | `read_only=True`                                 | read-only filesystem error              |
 | Privilege escalation                   | `user=1000`, `cap_drop=ALL`, `no-new-privileges` | runs as uid 1000                        |
 | Output flood                           | daemon log cap + response truncation             | truncated, host unaffected              |
@@ -69,6 +76,28 @@ curl -X POST localhost:8000/run \
   "truncated": false
 }
 ```
+
+## Demo
+
+Two unedited Claude Code sessions, recorded with every built-in tool disabled
+so the sandbox's `run_python` MCP tool was the agent's only way to execute
+anything:
+
+- [**Auditing its own sandbox**](demo/audit.md): asked to escape like a
+  penetration tester. In 6 tool calls it confirmed no network (not even
+  loopback), no root, a read-only filesystem, non-executable scratch space, and
+  disk, memory, and fork limits that hold. It also found that Docker's default
+  64 MB `/dev/shm` was a writable area the README didn't mention. That is now
+  capped at 1 MB (multiprocessing still needs it), with a regression test.
+  Its other suggestion, rlimits behind the cgroup caps, was taken for file
+  size and open files but not process count: `RLIMIT_NPROC` counts every
+  process of uid 1000, which without user-namespace remapping is shared by all
+  sandboxes.
+- [**Solving a problem by running code**](demo/solve.md): finds the first
+  10-digit prime in the digits of e by computing e to 1,000 digits with integer
+  arithmetic; one sandbox call, 0.24 s round trip.
+
+Re-record with `python demo/run_demo.py` (needs the `claude` CLI, logged in).
 
 ## Use it from an agent (MCP)
 

@@ -102,6 +102,42 @@ def test_output_flood_contained_by_log_cap_and_truncation():
     assert len(r.stdout.encode()) <= MAX_OUTPUT_BYTES
 
 
+def test_dev_shm_capped_but_multiprocessing_works():
+    """Contained by: shm_size=1m (found by the agent audit in demo/audit.md)"""
+    code = """
+import multiprocessing as mp
+with mp.Pool(2) as p:
+    print("pool", p.map(abs, [-1, -2]))
+try:
+    open("/dev/shm/fill", "wb").write(b"0" * 2 * 1024 * 1024)
+    print("WROTE 2MB")
+except OSError as e:
+    print("shm", e.errno)
+"""
+    r = run_code(code, timeout_s=15)
+    assert "pool [1, 2]" in r.stdout, r.stderr
+    assert "WROTE 2MB" not in r.stdout
+    assert "shm 28" in r.stdout  # ENOSPC
+
+
+def test_rlimit_backstops():
+    """Contained by: ulimits fsize=32MiB, nofile=1024"""
+    code = """
+import resource, os
+print(resource.getrlimit(resource.RLIMIT_FSIZE)[0], resource.getrlimit(resource.RLIMIT_NOFILE)[0])
+fds = []
+try:
+    for _ in range(5000):
+        fds.append(os.open("/dev/null", os.O_RDONLY))
+except OSError as e:
+    print("nofile", e.errno, len(fds) < 1024)
+"""
+    r = run_code(code, timeout_s=10)
+    lines = r.stdout.split("\n")
+    assert lines[0] == f"{32 * 1024 * 1024} 1024"
+    assert "nofile 24 True" in r.stdout  # EMFILE
+
+
 # --- seccomp (seccomp/sandbox.json) ---------------------------------------
 #
 # Each syscall is invoked by number via libc's syscall() with zeroed arguments,
