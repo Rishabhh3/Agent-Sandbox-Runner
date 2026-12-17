@@ -1,0 +1,59 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # Both architectures the seccomp profile targets. Syscall numbers and the
+    # legacy syscalls glibc may use differ between them, so a pass on one says
+    # nothing about the other.
+    name: ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build sandbox image
+        run: docker build -f Dockerfile.sandbox -t sandbox-python:latest .
+
+      - name: Environment
+        run: |
+          uname -a
+          docker version --format 'docker {{.Server.Version}}'
+          docker info --format 'cgroup {{.CgroupVersion}}, security {{.SecurityOptions}}'
+
+      - name: Smoke test the seccomp profile
+        # Fails fast with a readable error if the interpreter cannot even start
+        # under the allowlist, before the full suite runs.
+        run: python -c "from runner import run_code; r = run_code('print(1)'); print(r); assert r.stdout == '1\n', r"
+
+      - name: Tests (adversarial + MCP)
+        run: pytest tests/ -v
