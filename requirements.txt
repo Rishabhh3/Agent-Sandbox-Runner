@@ -2,3 +2,4 @@ fastapi
 uvicorn[standard]
 docker
 pytest
+mcp>=2.3,<3

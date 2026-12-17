@@ -56,6 +56,43 @@ curl -X POST localhost:8000/run \
 }
 ```
 
+## Use it from an agent (MCP)
+
+`mcp_server.py` exposes the runner as an [MCP](https://modelcontextprotocol.io)
+tool, `run_python`, so any MCP client can discover it with a typed schema and
+call it with no per-agent HTTP glue. It calls `runner.run_code` directly; the
+FastAPI service is a separate front end over the same function, and both enforce
+the same limits.
+
+Register it with Claude Code (stdio, launched on demand):
+
+```bash
+claude mcp add sandbox -- "$PWD/.venv/bin/python" "$PWD/mcp_server.py"
+```
+
+Or in any client's JSON config:
+
+```json
+{
+  "mcpServers": {
+    "sandbox": {
+      "command": "/abs/path/to/.venv/bin/python",
+      "args": ["/abs/path/to/mcp_server.py"]
+    }
+  }
+}
+```
+
+For a networked client, serve Streamable HTTP instead (binds 127.0.0.1 by default):
+
+```bash
+python mcp_server.py --http --port 8001   # endpoint: http://127.0.0.1:8001/mcp
+```
+
+The tool returns the same fields as `POST /run`, as structured content. A
+program that crashes or exits non-zero is a normal result; only sandbox
+failures (Docker down, image not built, bad arguments) come back as tool errors.
+
 ## Tests
 
 ```bash

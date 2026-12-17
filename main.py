@@ -1,15 +1,15 @@
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
-from runner import run_code
+from runner import MEMORY_MB_RANGE, TIMEOUT_S_RANGE, run_code
 
 app = FastAPI(title="Agent Sandbox Runner")
 
 
 class RunRequest(BaseModel):
     code: str
-    timeout_s: int = Field(default=5, ge=1, le=30)
-    memory_mb: int = Field(default=256, ge=64, le=1024)
+    timeout_s: int = Field(default=5, ge=TIMEOUT_S_RANGE[0], le=TIMEOUT_S_RANGE[1])
+    memory_mb: int = Field(default=256, ge=MEMORY_MB_RANGE[0], le=MEMORY_MB_RANGE[1])
 
 
 class RunResponse(BaseModel):

@@ -5,6 +5,7 @@ Every call creates a fresh container, runs one program in it, and destroys it.
 Nothing persists between calls.
 """
 
+import functools
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -17,7 +18,17 @@ IMAGE = "sandbox-python:latest"
 MAX_OUTPUT_BYTES = 64 * 1024  # truncate anything beyond this
 SECCOMP_PROFILE = Path(__file__).parent.joinpath("seccomp/sandbox.json").read_text()
 
-client = docker.from_env()
+# Request limits, shared by every front end (HTTP API, MCP server) so they
+# cannot drift apart. Inclusive bounds.
+TIMEOUT_S_RANGE = (1, 30)
+MEMORY_MB_RANGE = (64, 1024)
+
+
+@functools.cache
+def _client() -> docker.DockerClient:
+    # Created on first use rather than at import, so a front end can start (and
+    # report a clear error per call) while the Docker daemon is down.
+    return docker.from_env()
 
 
 @dataclass
@@ -37,7 +48,7 @@ def run_code(code: str, timeout_s: int = 5, memory_mb: int = 256) -> Result:
 
     container = None
     try:
-        container = client.containers.create(
+        container = _client().containers.create(
             image=IMAGE,
             command=["python", "/sandbox/main.py"],
 
