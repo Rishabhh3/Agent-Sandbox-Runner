@@ -1,7 +1,7 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from runner import MEMORY_MB_RANGE, TIMEOUT_S_RANGE, run_code
+from runner import MEMORY_MB_RANGE, TIMEOUT_S_RANGE, SandboxBusy, run_code
 
 app = FastAPI(title="Agent Sandbox Runner")
 
@@ -24,7 +24,10 @@ class RunResponse(BaseModel):
 # threadpool, so the blocking Docker calls don't stall the event loop.
 @app.post("/run", response_model=RunResponse)
 def run(req: RunRequest) -> RunResponse:
-    result = run_code(req.code, timeout_s=req.timeout_s, memory_mb=req.memory_mb)
+    try:
+        result = run_code(req.code, timeout_s=req.timeout_s, memory_mb=req.memory_mb)
+    except SandboxBusy as e:
+        raise HTTPException(status_code=503, detail=str(e), headers={"Retry-After": "5"})
     return RunResponse(**result.__dict__)
 
 

@@ -1,26 +1,36 @@
 # Agent Sandbox Runner
 
-An HTTP service that executes untrusted, LLM-generated code inside disposable
-Docker containers and returns the output, without letting that code affect the host.
+A service that executes untrusted, LLM-generated code inside disposable Docker
+containers and returns the output, without letting that code affect the host.
+Agents reach it as an MCP tool (`run_python`) or over a plain HTTP API.
 
 Every request gets a fresh container: no network, capped memory and CPU, a
 read-only root filesystem, a process-count limit, dropped Linux capabilities,
-and a non-root user. The container is destroyed when the run finishes.
+a non-root user, and a hand-written seccomp allowlist of 114 syscalls (Docker's
+default allows 380). The container is destroyed when the run finishes.
 
 ## Containment
 
 | Attack                                 | Contained by                                     | Result                                  |
 | -------------------------------------- | ------------------------------------------------ | --------------------------------------- |
 | Fork bomb                              | `pids_limit=64`                                  | process creation fails, host unaffected |
-| Memory balloon (2GB under a 128MB cap) | `mem_limit` + `memswap_limit`                    | OOM-killed                              |
+| Memory balloon (2GB under a 1GB cap)   | `mem_limit` + `memswap_limit`                    | OOM-killed                              |
 | Infinite loop                          | host-side wall-clock kill                        | `timed_out=true`                        |
 | Network exfiltration                   | `network_disabled=True`                          | connection fails                        |
 | Disk filler (1GB)                      | `tmpfs size=32m`                                 | `ENOSPC`                                |
 | Writing to `/etc`                      | `read_only=True`                                 | read-only filesystem error              |
 | Privilege escalation                   | `user=1000`, `cap_drop=ALL`, `no-new-privileges` | runs as uid 1000                        |
 | Output flood                           | daemon log cap + response truncation             | truncated, host unaffected              |
+| `ptrace`, `process_vm_readv/writev`    | seccomp allowlist                                | `EPERM` (Docker's default allows these) |
+| Fileless exec via `memfd_create`       | seccomp allowlist                                | `EPERM` (would bypass `noexec /tmp`)    |
+| Namespace creation (`unshare`, `clone`) | seccomp: `clone` allowed only without `CLONE_NEW*` | `EPERM`; threads still work          |
+| Kernel attack surface (`bpf`, `mount`, `keyctl`, `perf_event_open`, `io_uring_setup`) | seccomp allowlist | `EPERM`                        |
+| Parallel-call flood                    | host-wide cap of 4 concurrent sandboxes          | excess calls get a busy error after 10s |
 
-Each row is an executable test in `tests/test_adversarial.py`.
+Each row is an executable test in `tests/test_adversarial.py`. The seccomp tests
+for syscalls Docker's default profile allows fail if the runner is pointed back
+at `seccomp/default.json`, so they check this profile specifically, not just
+"some seccomp profile is on".
 
 ## Setup
 
@@ -99,13 +109,31 @@ failures (Docker down, image not built, bad arguments) come back as tool errors.
 pytest tests/ -v
 ```
 
+## Configuration
+
+| Variable                 | Default | Meaning                                                                 |
+| ------------------------ | ------- | ----------------------------------------------------------------------- |
+| `SANDBOX_MAX_CONCURRENT` | `4`     | Sandboxes that may run at once. Worst-case memory is this × 1 GB.        |
+
+When every slot is taken, a call waits up to 10s, then fails: HTTP returns
+`503` with `Retry-After`, and MCP returns a tool error telling the agent to retry.
+
 ## Known limitations
 
-- Uses Docker's default seccomp profile rather than a hand-written syscall
-  allowlist, so a kernel exploit through an unnecessary syscall is not blocked.
 - No user-namespace remapping, so container uid 1000 is host uid 1000.
+- The seccomp profile was traced and tested on aarch64. It lists x86_64, but
+  omits legacy x86_64-only syscalls (`open`, `stat`, `mkdir`, ...) that modern
+  glibc does not use; a binary that calls them directly gets `EPERM`.
+- The concurrency cap is per process: running several server processes
+  multiplies it.
 - Cold start is ~200-400ms per request; there is no warm container pool.
 - Python only.
+
+## Seccomp profile
+
+`seccomp/sandbox.json` allows 114 syscalls and returns `EPERM` for everything
+else. Docker's default profile (`seccomp/default.json`, kept for comparison)
+allows 380.
 
 ### Deriving the profile
 

@@ -6,11 +6,16 @@ mechanism stopped it. If any of these fail, the sandbox is not a sandbox.
 """
 
 import sys
+import threading
+import time
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from runner import run_code  # noqa: E402
+import runner  # noqa: E402
+from runner import MAX_OUTPUT_BYTES, run_code  # noqa: E402
 
 
 def test_fork_bomb_contained_by_pids_limit():
@@ -87,3 +92,148 @@ def test_normal_code_still_works():
     assert r.stdout.strip() == "5050"
     assert r.exit_code == 0
     assert r.timed_out is False
+
+
+def test_output_flood_contained_by_log_cap_and_truncation():
+    """Contained by: daemon log cap (max-size=1m) + MAX_OUTPUT_BYTES truncation"""
+    code = 'import sys\nfor _ in range(10_000): sys.stdout.write("x" * 1023 + "\\n")'  # ~10 MB
+    r = run_code(code, timeout_s=20)
+    assert r.truncated is True
+    assert len(r.stdout.encode()) <= MAX_OUTPUT_BYTES
+
+
+# --- seccomp (seccomp/sandbox.json) ---------------------------------------
+#
+# Each syscall is invoked by number via libc's syscall() with zeroed arguments,
+# so the test does not depend on Python or glibc exposing a wrapper. Unfiltered,
+# these calls fail with an argument error (EFAULT, ESRCH, EAFNOSUPPORT) or
+# succeed; only the filter turns them into EPERM.
+
+# Allowed by Docker's default profile, refused by ours. These tests fail if
+# runner.py is pointed back at seccomp/default.json; that is what they prove.
+BLOCKED_BEYOND_DOCKER_DEFAULT = {  # name: (x86_64, aarch64)
+    "ptrace": (101, 117),             # attach to / control another process
+    "process_vm_readv": (310, 270),   # read another process's memory
+    "process_vm_writev": (311, 271),  # write another process's memory
+    "memfd_create": (319, 279),       # anonymous executable file: bypasses noexec /tmp
+    "socket": (41, 198),              # second layer behind network_disabled
+}
+
+# Refused by Docker's default profile too (or by cap_drop=ALL). Kept as
+# regression tests: the allowlist must never let these back in.
+ALWAYS_BLOCKED = {
+    "unshare": (272, 97),
+    "mount": (165, 40),
+    "bpf": (321, 280),
+    "keyctl": (250, 219),
+    "perf_event_open": (298, 241),
+    "io_uring_setup": (425, 425),
+}
+
+
+def _call_syscall(x86: int, arm: int) -> list[str]:
+    code = f"""
+import ctypes, errno, platform
+libc = ctypes.CDLL(None, use_errno=True)
+nr = {{"x86_64": {x86}, "aarch64": {arm}}}[platform.machine()]
+rc = libc.syscall(nr, 0, 0, 0, 0, 0)
+print(rc, errno.errorcode.get(ctypes.get_errno(), ctypes.get_errno()))
+"""
+    r = run_code(code, timeout_s=10)
+    assert r.exit_code == 0, r.stderr
+    return r.stdout.split()
+
+
+@pytest.mark.parametrize("name", sorted(BLOCKED_BEYOND_DOCKER_DEFAULT))
+def test_seccomp_refuses_syscall_docker_default_allows(name):
+    """Contained by: seccomp allowlist (default action EPERM)"""
+    assert _call_syscall(*BLOCKED_BEYOND_DOCKER_DEFAULT[name]) == ["-1", "EPERM"]
+
+
+@pytest.mark.parametrize("name", sorted(ALWAYS_BLOCKED))
+def test_seccomp_refuses_kernel_attack_surface(name):
+    """Contained by: seccomp allowlist (also refused by Docker's default profile)"""
+    assert _call_syscall(*ALWAYS_BLOCKED[name]) == ["-1", "EPERM"]
+
+
+def test_namespace_clone_refused_but_threads_allowed():
+    """Contained by: clone argument filter (no CLONE_NEW* flags)"""
+    code = """
+import ctypes, errno, threading
+libc = ctypes.CDLL(None, use_errno=True)
+CLONE_NEWUSER = 0x10000000
+rc = libc.unshare(CLONE_NEWUSER)
+print("unshare", rc, errno.errorcode.get(ctypes.get_errno()))
+t = threading.Thread(target=lambda: print("thread ok")); t.start(); t.join()
+"""
+    r = run_code(code, timeout_s=10)
+    assert "unshare -1 EPERM" in r.stdout
+    assert "thread ok" in r.stdout
+
+
+def test_allowlist_does_not_break_ordinary_programs():
+    """Sanity check: the seccomp allowlist leaves common runtime paths working."""
+    code = """
+import json, subprocess, sys, tempfile, threading, concurrent.futures as cf
+with tempfile.NamedTemporaryFile("w+", dir="/tmp") as f:
+    json.dump({"a": 1}, f); f.flush(); f.seek(0); assert json.load(f) == {"a": 1}
+with cf.ThreadPoolExecutor(4) as ex:
+    assert sum(ex.map(lambda x: x * x, range(10))) == 285
+out = subprocess.run([sys.executable, "-c", "print(7 * 6)"], capture_output=True, text=True).stdout
+print("ok", out.strip())
+"""
+    r = run_code(code, timeout_s=15)
+    assert r.exit_code == 0, r.stderr
+    assert r.stdout.strip() == "ok 42"
+
+
+# --- host-wide concurrency cap ----------------------------------------------
+
+def test_parallel_flood_capped_by_max_concurrent_runs(monkeypatch):
+    """Contained by: MAX_CONCURRENT_RUNS semaphore"""
+    monkeypatch.setattr(runner, "_slots", threading.BoundedSemaphore(2))
+    monkeypatch.setattr(runner, "QUEUE_WAIT_S", 0.5)
+
+    peak = current = 0
+    lock = threading.Lock()
+
+    def fake_run(code, timeout_s, memory_mb):
+        nonlocal peak, current
+        with lock:
+            current += 1
+            peak = max(peak, current)
+        time.sleep(1.0)
+        with lock:
+            current -= 1
+        return runner.Result("", "", 0, False, False)
+
+    monkeypatch.setattr(runner, "_run_in_container", fake_run)
+
+    outcomes = []
+    def call():
+        try:
+            run_code("pass")
+            outcomes.append("ran")
+        except runner.SandboxBusy:
+            outcomes.append("busy")
+
+    threads = [threading.Thread(target=call) for _ in range(6)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+
+    assert peak == 2
+    assert outcomes.count("ran") == 2 and outcomes.count("busy") == 4
+
+
+def test_slot_released_after_failed_run(monkeypatch):
+    """A crash inside a run must not leak a slot."""
+    monkeypatch.setattr(runner, "_slots", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(runner, "QUEUE_WAIT_S", 0.1)
+
+    def boom(*a):
+        raise RuntimeError("docker exploded")
+
+    monkeypatch.setattr(runner, "_run_in_container", boom)
+    for _ in range(3):
+        with pytest.raises(RuntimeError):
+            run_code("pass")

@@ -19,6 +19,7 @@ from mcp import Client
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import mcp_server  # noqa: E402
+import runner  # noqa: E402
 from runner import Result  # noqa: E402
 
 
@@ -102,3 +103,13 @@ def test_end_to_end_through_real_sandbox():
     r = call("run_python", {"code": "import os; print(os.getuid())"})
     assert not r.is_error
     assert r.structured_content["stdout"].strip() == "1000"
+
+
+def test_capacity_exhaustion_tells_agent_to_retry(monkeypatch):
+    def busy(*a, **k):
+        raise runner.SandboxBusy("all 4 sandbox slots busy for 10s; retry later")
+
+    monkeypatch.setattr(mcp_server, "run_code", busy)
+    r = call("run_python", {"code": "print(1)"})
+    assert r.is_error
+    assert "call again" in r.content[0].text

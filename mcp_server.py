@@ -21,7 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from runner import IMAGE, MAX_OUTPUT_BYTES, MEMORY_MB_RANGE, TIMEOUT_S_RANGE, run_code
+from runner import IMAGE, MAX_OUTPUT_BYTES, MEMORY_MB_RANGE, TIMEOUT_S_RANGE, SandboxBusy, run_code
 
 mcp = MCPServer(
     name="agent-sandbox-runner",
@@ -75,6 +75,8 @@ def run_python(
     """
     try:
         result = run_code(code, timeout_s=timeout_s, memory_mb=memory_mb)
+    except SandboxBusy as e:
+        raise ToolError(f"Sandbox is at capacity ({e}). Wait a few seconds and call again.")
     except docker.errors.ImageNotFound:
         raise ToolError(
             f"Sandbox image {IMAGE!r} is not built on this host. "

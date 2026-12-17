@@ -6,8 +6,10 @@ Nothing persists between calls.
 """
 
 import functools
+import os
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +24,19 @@ SECCOMP_PROFILE = Path(__file__).parent.joinpath("seccomp/sandbox.json").read_te
 # cannot drift apart. Inclusive bounds.
 TIMEOUT_S_RANGE = (1, 30)
 MEMORY_MB_RANGE = (64, 1024)
+
+# Host-wide cap on simultaneous sandboxes. Per-container limits do nothing
+# against a caller that starts many containers at once: 40 parallel calls at
+# 1 GB each would ask the host for 40 GB. Worst case is now this many times
+# MEMORY_MB_RANGE[1]. A call that finds every slot taken waits QUEUE_WAIT_S,
+# then fails with SandboxBusy instead of queueing without bound.
+MAX_CONCURRENT_RUNS = int(os.environ.get("SANDBOX_MAX_CONCURRENT", "4"))
+QUEUE_WAIT_S = 10.0
+_slots = threading.BoundedSemaphore(MAX_CONCURRENT_RUNS)
+
+
+class SandboxBusy(Exception):
+    """Every sandbox slot stayed taken for QUEUE_WAIT_S; the caller should retry later."""
 
 
 @functools.cache
@@ -41,6 +56,17 @@ class Result:
 
 
 def run_code(code: str, timeout_s: int = 5, memory_mb: int = 256) -> Result:
+    if not _slots.acquire(timeout=QUEUE_WAIT_S):
+        raise SandboxBusy(
+            f"all {MAX_CONCURRENT_RUNS} sandbox slots busy for {QUEUE_WAIT_S:g}s; retry later"
+        )
+    try:
+        return _run_in_container(code, timeout_s, memory_mb)
+    finally:
+        _slots.release()
+
+
+def _run_in_container(code: str, timeout_s: int, memory_mb: int) -> Result:
     # The code goes in a host temp dir which we bind-mount read-only.
     # Passing it as a command-line argument would break on long input.
     workdir = tempfile.mkdtemp(prefix="sandbox-")
