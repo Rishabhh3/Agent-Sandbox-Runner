@@ -109,6 +109,12 @@ def _run_in_container(code: str, timeout_s: int, memory_mb: int, clock: _StageCl
     # Passing it as a command-line argument would break on long input.
     workdir = tempfile.mkdtemp(prefix="sandbox-")
     Path(workdir, "main.py").write_text(code)
+    # mkdtemp makes the dir 0700 for the host user, and on a Linux host the
+    # bind mount keeps real ownership, so container uid 1000 could not read it
+    # (Docker Desktop's file sharing hides this). 0711 lets uid 1000 reach the
+    # file by its exact path without letting other host users list the dir.
+    os.chmod(workdir, 0o711)
+    os.chmod(Path(workdir, "main.py"), 0o644)
     clock.lap("setup")
 
     container = None
