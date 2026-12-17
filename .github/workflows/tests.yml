@@ -51,9 +51,22 @@ jobs:
           docker info --format 'cgroup {{.CgroupVersion}}, security {{.SecurityOptions}}'
 
       - name: Smoke test the seccomp profile
-        # Fails fast with a readable error if the interpreter cannot even start
-        # under the allowlist, before the full suite runs.
-        run: python -c "from runner import run_code; r = run_code('print(1)'); print(r); assert r.stdout == '1\n', r"
+        # Fails fast with a readable annotation if the interpreter cannot even
+        # start under the allowlist, before the full suite runs.
+        run: python .github/ci_smoke.py
 
       - name: Tests (adversarial + MCP)
-        run: pytest tests/ -v
+        run: pytest tests/ -v --junitxml=junit.xml
+
+      - name: Annotate test failures
+        # Surface each failing test as an annotation on the run summary.
+        if: failure() && hashFiles('junit.xml') != ''
+        run: |
+          python - <<'EOF'
+          import xml.etree.ElementTree as ET
+          for case in ET.parse("junit.xml").iter("testcase"):
+              for bad in list(case.iter("failure")) + list(case.iter("error")):
+                  text = (bad.get("message") or "") + "\n" + (bad.text or "")[-1500:]
+                  text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::error title={case.get('name')}::{text}")
+          EOF
