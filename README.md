@@ -1,5 +1,7 @@
 # Agent Sandbox Runner
 
+[![tests](https://github.com/Rishabhh3/Agent-Sandbox-Runner/actions/workflows/tests.yml/badge.svg)](https://github.com/Rishabhh3/Agent-Sandbox-Runner/actions/workflows/tests.yml)
+
 A service that executes untrusted, LLM-generated code inside disposable Docker
 containers and returns the output, without letting that code affect the host.
 Agents reach it as an MCP tool (`run_python`) or over a plain HTTP API.
@@ -199,9 +201,8 @@ When every slot is taken, a call waits up to 10s, then fails: HTTP returns
 ## Known limitations
 
 - No user-namespace remapping, so container uid 1000 is host uid 1000.
-- The seccomp profile was traced and tested on aarch64. It lists x86_64, but
-  omits legacy x86_64-only syscalls (`open`, `stat`, `mkdir`, ...) that modern
-  glibc does not use; a binary that calls them directly gets `EPERM`.
+- The seccomp profile targets x86_64 and aarch64 only; CI runs the full suite
+  on both (GitHub Actions, Ubuntu 24.04).
 - The concurrency cap is per process: running several server processes
   multiplies it.
 - Every request pays the full container lifecycle (136 ms p50); there is no
@@ -215,6 +216,19 @@ When every slot is taken, a call waits up to 10s, then fails: HTTP returns
 `seccomp/sandbox.json` allows 114 syscalls and returns `EPERM` for everything
 else. Docker's default profile (`seccomp/default.json`, kept for comparison)
 allows 380.
+
+On x86_64 it also allows `arch_prctl` (every x86_64 process needs it to set up
+thread-local storage) and 27 legacy syscalls such as `unlink`, `mkdir`, and
+`fork`. glibc on x86_64 still calls these directly where aarch64, which never
+had them, uses `unlinkat`, `mkdirat`, and `clone`. Each one is only allowed if
+its modern equivalent already is, so they add no kernel attack surface:
+`unlink(p)` is `unlinkat(AT_FDCWD, p, 0)`, and `fork()` is `clone` without
+namespace flags. Legacy forms of still-blocked calls (`signalfd`, `mknod`,
+`inotify_init`, `alarm`) stay blocked.
+
+The first CI run caught both gaps, along with a bind-mount permission bug,
+which Docker Desktop on macOS had hidden. That's the case for running the
+suite on native Linux for both architectures.
 
 ### Deriving the profile
 
