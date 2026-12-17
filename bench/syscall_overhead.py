@@ -16,7 +16,7 @@ import argparse
 import json
 import random
 
-from _common import PROFILES, environment, env_block, pct, runner, save, summary, use_profile
+from _common import PROFILES, bypass_pool, environment, env_block, pct, runner, save, summary, use_profile
 
 CALLS = 1_000_000
 WORKLOADS = {
@@ -45,6 +45,7 @@ def sample(profile: str, workload: str) -> float:
 
 
 def main() -> None:
+    bypass_pool()  # each sample must run under the profile being measured
     ap = argparse.ArgumentParser()
     ap.add_argument("-n", type=int, default=15, help="sandboxes per (profile, workload)")
     ap.add_argument("--seed", type=int, default=0)

@@ -27,6 +27,12 @@ def use_profile(name: str) -> None:
     runner.SECCOMP_PROFILE = PROFILES[name]
 
 
+def bypass_pool() -> None:
+    """Make every run create its own container. Needed whenever profiles are
+    switched: a pooled container keeps the profile it was created with."""
+    runner._pool = runner._Pool(0, runner.DEFAULT_MEMORY_MB)
+
+
 def environment() -> dict:
     def sh(*cmd: str) -> str:
         try:

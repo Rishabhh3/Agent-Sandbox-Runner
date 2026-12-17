@@ -21,7 +21,17 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 from pydantic import BaseModel, Field
 
-from runner import IMAGE, MAX_OUTPUT_BYTES, MEMORY_MB_RANGE, TIMEOUT_S_RANGE, SandboxBusy, run_code
+from runner import (
+    DEFAULT_MEMORY_MB,
+    IMAGE,
+    MAX_CODE_CHARS,
+    MAX_OUTPUT_BYTES,
+    MEMORY_MB_RANGE,
+    TIMEOUT_S_RANGE,
+    SandboxBusy,
+    run_code,
+    start_pool,
+)
 
 mcp = MCPServer(
     name="agent-sandbox-runner",
@@ -50,7 +60,10 @@ class RunResult(BaseModel):
     ),
 )
 def run_python(
-    code: Annotated[str, Field(description="A complete Python 3.11 program. Print what you want to see.")],
+    code: Annotated[
+        str,
+        Field(max_length=MAX_CODE_CHARS, description="A complete Python 3.11 program. Print what you want to see."),
+    ],
     timeout_s: Annotated[
         int,
         Field(ge=TIMEOUT_S_RANGE[0], le=TIMEOUT_S_RANGE[1], description="Wall-clock limit in seconds."),
@@ -58,7 +71,7 @@ def run_python(
     memory_mb: Annotated[
         int,
         Field(ge=MEMORY_MB_RANGE[0], le=MEMORY_MB_RANGE[1], description="Memory cap in MiB (no swap)."),
-    ] = 256,
+    ] = DEFAULT_MEMORY_MB,
 ) -> RunResult:
     """Execute a Python program in a fresh, isolated sandbox and return its output.
 
@@ -68,7 +81,9 @@ def run_python(
     Environment: Python 3.11 standard library only (no pip, no third-party
     packages), no network, no stdin, read-only filesystem except a 32 MB /tmp,
     non-root user, 0.5 CPU, max 64 processes. Results come from stdout/stderr,
-    so print anything you need back.
+    so print anything you need back. Leave memory_mb at its default unless you
+    need more: default-memory calls start from a pre-warmed container and
+    return several times faster.
 
     A non-zero exit code or a traceback in stderr is a normal result for you to
     read, not a tool failure.
@@ -93,6 +108,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind address (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8001, help="HTTP port (default: 8001)")
     args = parser.parse_args()
+    start_pool()  # warm containers before the first call, not on it
 
     if args.http:
         mcp.run("streamable-http", host=args.host, port=args.port)

@@ -18,6 +18,18 @@ import runner  # noqa: E402
 from runner import MAX_OUTPUT_BYTES, run_code  # noqa: E402
 
 
+@pytest.fixture(autouse=True, params=["warm", "cold"])
+def pool_mode(request, monkeypatch):
+    """Run every containment test through both paths: a pre-started pooled
+    container and a freshly created one. They must be indistinguishable."""
+    if request.param == "cold":
+        monkeypatch.setattr(runner, "_pool", runner._Pool(0, runner.DEFAULT_MEMORY_MB))
+    else:
+        runner.start_pool()
+        assert runner._pool.wait_full(60), runner._pool.last_error
+    return request.param
+
+
 def test_fork_bomb_contained_by_pids_limit():
     """Contained by: pids_limit=64"""
     code = """

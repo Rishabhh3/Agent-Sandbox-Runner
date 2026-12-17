@@ -1,5 +1,5 @@
 """
-Cold-start latency: how long one sandboxed `print(1)` takes end to end, where
+Cold-start latency (no warm pool): how long one sandboxed `print(1)` takes end to end, where
 that time goes, and whether the seccomp profile changes it.
 
 Each iteration runs once under every seccomp configuration, in shuffled order,
@@ -14,17 +14,16 @@ import argparse
 import random
 import time
 
-from _common import PROFILES, environment, env_block, pct, runner, save, summary, use_profile
+from _common import PROFILES, bypass_pool, environment, env_block, pct, runner, save, summary, use_profile
 
-STAGES = ["queue", "setup", "create", "start", "wait", "logs", "remove"]
+STAGES = ["queue", "create", "start", "deliver", "run", "exit"]
 STAGE_NOTES = {
     "queue": "wait for a concurrency slot",
-    "setup": "write code to a host temp dir",
     "create": "Docker API: create container (config, seccomp, mounts)",
-    "start": "Docker API: start (namespaces, cgroups, tini)",
-    "wait": "Python interpreter starts, runs, exits",
-    "logs": "two Docker API calls: stdout, stderr",
-    "remove": "Docker API: remove container + temp dir",
+    "start": "Docker API: start (namespaces, cgroups, seccomp install, tini)",
+    "deliver": "attach, write code to the loader's stdin",
+    "run": "interpreter finishes starting, runs the code, output streams back",
+    "exit": "Docker API: collect exit code",
 }
 CODE = "print(1)"
 
@@ -40,6 +39,10 @@ def one_run(profile: str) -> tuple[float, dict[str, float]]:
 
 
 def main() -> None:
+    # Pooled containers keep the seccomp profile they were created with, so the
+    # pool is bypassed here: every run creates its container under the profile
+    # being measured. See warm_pool.py for the pooled path.
+    bypass_pool()
     ap = argparse.ArgumentParser()
     ap.add_argument("-n", type=int, default=100, help="measured runs per profile")
     ap.add_argument("--warmup", type=int, default=5, help="discarded runs per profile")

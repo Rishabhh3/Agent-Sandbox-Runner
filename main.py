@@ -1,15 +1,32 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from runner import MEMORY_MB_RANGE, TIMEOUT_S_RANGE, SandboxBusy, run_code
+from runner import (
+    DEFAULT_MEMORY_MB,
+    MAX_CODE_CHARS,
+    MEMORY_MB_RANGE,
+    TIMEOUT_S_RANGE,
+    SandboxBusy,
+    run_code,
+    start_pool,
+)
 
-app = FastAPI(title="Agent Sandbox Runner")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    start_pool()  # warm containers before the first request, not on it
+    yield
+
+
+app = FastAPI(title="Agent Sandbox Runner", lifespan=lifespan)
 
 
 class RunRequest(BaseModel):
-    code: str
+    code: str = Field(max_length=MAX_CODE_CHARS)
     timeout_s: int = Field(default=5, ge=TIMEOUT_S_RANGE[0], le=TIMEOUT_S_RANGE[1])
-    memory_mb: int = Field(default=256, ge=MEMORY_MB_RANGE[0], le=MEMORY_MB_RANGE[1])
+    memory_mb: int = Field(default=DEFAULT_MEMORY_MB, ge=MEMORY_MB_RANGE[0], le=MEMORY_MB_RANGE[1])
 
 
 class RunResponse(BaseModel):

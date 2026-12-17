@@ -6,15 +6,19 @@ A service that executes untrusted, LLM-generated code inside disposable Docker
 containers and returns the output, without letting that code affect the host.
 Agents reach it as an MCP tool (`run_python`) or over a plain HTTP API.
 
-Every request gets a fresh container: no network, capped memory and CPU, a
-read-only root filesystem (writable only in a 32 MB `/tmp` and a 1 MB
-`/dev/shm`, both non-executable), a process-count limit, dropped Linux capabilities,
-a non-root user, and a hand-written seccomp allowlist of 114 syscalls (Docker's
-default allows 380). The container is destroyed when the run finishes.
+Every request runs in a container that has never run anything else: no
+network, capped memory and CPU, a read-only root filesystem (writable only in a
+32 MB `/tmp`, a 1 MB `/dev/shm`, and the 5 MB `/sandbox` holding the program,
+all non-executable), a process-count limit, dropped Linux capabilities, a
+non-root user, and a hand-written seccomp allowlist of 114 syscalls (Docker's
+default allows 380). The container is destroyed when the run finishes. A small
+pool of containers is started ahead of time, so most requests skip container
+start-up entirely; a pooled container is still used for exactly one program.
 
-A fresh sandbox runs `print(1)` in **136 ms at p50 (208 ms p95)**, and the
-seccomp allowlist adds no measurable start-up cost, where Docker's default
-profile adds 17 ms ([benchmarks](#performance)).
+A request runs `print(1)` in **30 ms at p50 (47 ms p95)** from the warm pool,
+against 117 ms when the container is created on demand. The seccomp allowlist
+costs 4.5 ms at container start, where Docker's default profile costs 20 ms
+([benchmarks](#performance)).
 
 In a [recorded session](demo/audit.md), an agent given only this sandbox was
 asked to break out of it. Every escape attempt failed, and it found one real
@@ -33,14 +37,17 @@ gap, a writable 64 MB `/dev/shm`, which is now capped ([details](#demo)).
 | File-descriptor exhaustion             | `nofile` ulimit = 1024                           | `EMFILE`                                |
 | Writing to `/etc`                      | `read_only=True`                                 | read-only filesystem error              |
 | Privilege escalation                   | `user=1000`, `cap_drop=ALL`, `no-new-privileges` | runs as uid 1000                        |
-| Output flood                           | daemon log cap + response truncation             | truncated, host unaffected              |
+| Output flood                           | host reads ≤64 KB per stream; daemon keeps no logs | truncated, nothing written to host disk |
+| State left for the next run            | every container, pooled or not, runs one program | next run sees a clean container         |
 | `ptrace`, `process_vm_readv/writev`    | seccomp allowlist                                | `EPERM` (Docker's default allows these) |
 | Fileless exec via `memfd_create`       | seccomp allowlist                                | `EPERM` (would bypass `noexec /tmp`)    |
 | Namespace creation (`unshare`, `clone`) | seccomp: `clone` allowed only without `CLONE_NEW*` | `EPERM`; threads still work          |
 | Kernel attack surface (`bpf`, `mount`, `keyctl`, `perf_event_open`, `io_uring_setup`) | seccomp allowlist | `EPERM`                        |
 | Parallel-call flood                    | host-wide cap of 4 concurrent sandboxes          | excess calls get a busy error after 10s |
 
-Each row is an executable test in `tests/test_adversarial.py`. The seccomp tests
+Each row is an executable test in `tests/test_adversarial.py` (single-use is in
+`tests/test_pool.py`), and the whole suite runs twice: once through a pooled
+container and once through a freshly created one. The seccomp tests
 for syscalls Docker's default profile allows fail if the runner is pointed back
 at `seccomp/default.json`, so they check this profile specifically, not just
 "some seccomp profile is on".
@@ -146,45 +153,65 @@ pytest tests/ -v
 
 ## Performance
 
-Measured on an Apple M4 under Docker Desktop 29.1 (linuxkit 6.12 VM, aarch64).
-Full tables and raw samples are in [`bench/results/`](bench/results/).
+Measured on an Apple M4 under Docker Desktop 29.1 (linuxkit 6.12 VM, aarch64),
+with no other containers running. Full tables and raw samples are in
+[`bench/results/`](bench/results/).
 
-**Cold start**: 100 runs of `print(1)` per seccomp profile, interleaved in
-shuffled order so host drift hits every profile equally.
+**Warm vs cold.** `print(1)`, 100 runs each, interleaved in shuffled order.
 
-| seccomp profile          | p50     | p95     |
-| ------------------------ | ------: | ------: |
-| this project (114 rules) | 136 ms  | 208 ms  |
-| Docker default (~380)    | 153 ms  | 206 ms  |
-| none (`unconfined`)      | 135 ms  | 182 ms  |
+| path                                  | p50    | p95    |
+| ------------------------------------- | -----: | -----: |
+| warm (pre-started pooled container)   | 30 ms  | 47 ms  |
+| cold (container created on demand)    | 117 ms | 133 ms |
 
-Where the 136 ms goes:
+The cold figure is from the cold-only benchmark. Cold runs interleaved with
+warm ones measured 143 ms, because they compete with the pool's refills for the
+Docker daemon; 117 ms is the fairer baseline, giving a 3.9x speed-up at p50.
 
-| stage    | p50   | share |                                                  |
-| -------- | ----: | ----: | ------------------------------------------------ |
-| `start`  | 51 ms | 38%   | namespaces, cgroups, seccomp install, tini        |
-| `create` | 39 ms | 29%   | Docker API call with the full container config    |
-| `wait`   | 19 ms | 14%   | the Python interpreter itself starts, runs, exits |
-| `remove` | 13 ms | 9%    |                                                   |
-| `logs`   | 12 ms | 9%    | two API calls, stdout and stderr                  |
+Where the time goes:
 
-Python itself is 14% of the request; the other 86% is container lifecycle,
-so a pool of pre-started containers is the next lever, not interpreter tuning.
+| stage     | warm  | cold  |                                                        |
+| --------- | ----: | ----: | ------------------------------------------------------ |
+| `create`  | –     | 47 ms | Docker API call with the full container config          |
+| `start`   | –     | 48 ms | namespaces, cgroups, seccomp install, tini, interpreter |
+| `deliver` | 4 ms  | 3 ms  | attach and write the program to the loader's stdin      |
+| `run`     | 22 ms | 16 ms | run it, stream output back, process exits               |
+| `exit`    | 3 ms  | 3 ms  | collect the exit code                                   |
+
+Container removal (about 13 ms) happens after the response and is in neither
+column. 81% of a cold request is create and start, which is exactly what the
+pool takes off the request path.
+
+**Back-to-back burst.** 100 requests with no pause between them, faster than
+the pool can be refilled one container at a time:
+
+|           | p50    | p95    | requests/s | served from pool |
+| --------- | -----: | -----: | ---------: | ---------------: |
+| with pool | 72 ms  | 149 ms | 11.6       | 100/100          |
+| no pool   | 128 ms | 148 ms | 7.7        | –                |
+
+The first version of the pool lost this comparison (6.2 requests/s, 404 ms
+p95): when it ran dry, each request started its own cold container in
+parallel with the refill, and the two slowed each other down. Now the pool
+refills with one worker per slot, and a request that finds it empty waits for
+the refill already in progress instead.
 
 **seccomp cost.** Two separate effects:
 
-- *Per container:* Docker's default profile adds 17 ms at p50 (bootstrap 95%
-  CI 11 to 22 ms), almost all in `start` (+12.5 ms), the stage where the
-  filter is compiled and installed. This project's 3 KB profile is
-  indistinguishable from no filter (CI −5 to +4 ms); Docker's is 13 KB.
+- *Per container:* compared with no filter, this project's 3 KB profile adds
+  4.5 ms at p50 to a cold start (bootstrap 95% CI 2 to 8 ms). Docker's 13 KB
+  default adds 15.5 ms more than that (CI 13 to 18 ms), almost all in `start`,
+  where the filter is compiled and installed. Warm requests pay neither: the
+  filter was installed before the request arrived.
 - *Per syscall:* measured inside the sandbox over 1M calls, any filter costs
-  about 22 ns per call, the same for both profiles: +18% on `getppid` (the
-  cheapest syscall there is), +4% on `stat`. A shorter allowlist does not make
+  about 22 ns per call, the same for both profiles: +17% on `getppid` (the
+  cheapest syscall there is), +5% on `stat`. A shorter allowlist does not make
   each syscall cheaper; it makes the container start faster.
 
 Reproduce:
 
 ```bash
+python bench/warm_pool.py          # ~1 min
 python bench/cold_start.py         # ~1 min
 python bench/syscall_overhead.py   # ~5 min
 ```
@@ -194,9 +221,33 @@ python bench/syscall_overhead.py   # ~5 min
 | Variable                 | Default | Meaning                                                                 |
 | ------------------------ | ------- | ----------------------------------------------------------------------- |
 | `SANDBOX_MAX_CONCURRENT` | `4`     | Sandboxes that may run at once. Worst-case memory is this × 1 GB.        |
+| `SANDBOX_POOL_SIZE`      | `2`     | Pre-started containers kept ready. `0` disables the pool.               |
 
 When every slot is taken, a call waits up to 10s, then fails: HTTP returns
 `503` with `Retry-After`, and MCP returns a tool error telling the agent to retry.
+
+## How a run works
+
+Each container starts a small loader (`runner.LOADER`) that blocks reading its
+stdin. Pooled containers are created and started ahead of time and wait there;
+a cold request does the same steps on demand.
+
+1. The host attaches to the container's stdin, stdout and stderr in one
+   connection, writes the program, and closes stdin.
+2. The loader writes the program to `/sandbox/main.py`, sends one NUL byte on
+   stdout as proof it is alive, then runs it as `__main__` in the interpreter
+   that is already running. Tracebacks, `__file__`, `inspect`, and
+   multiprocessing (`fork` and `spawn`) behave as for a plain `python main.py`.
+3. The host reads output as it streams back, keeping at most 64 KB per stream,
+   and kills the container at the time limit.
+4. The used container is removed in the background, after the response.
+
+The NUL byte is how the host tells a dead pooled container (nothing ran, so
+retry cold) from a program that ran and failed; nothing of the program runs
+before it, so the program cannot forge it. Pooled containers get only the
+default 256 MB limit; requests for other limits run cold. Every container is
+labeled with its creator's host and PID, so ones orphaned by a crash are
+removed the next time a pool starts.
 
 ## Known limitations
 
@@ -205,8 +256,13 @@ When every slot is taken, a call waits up to 10s, then fails: HTTP returns
   on both (GitHub Actions, Ubuntu 24.04).
 - The concurrency cap is per process: running several server processes
   multiplies it.
-- Every request pays the full container lifecycle (136 ms p50); there is no
-  warm container pool.
+- The pool is per process. A tight loop of requests outruns its refill and
+  waits for containers to be ready (72 ms p50 back-to-back, against 30 ms when
+  requests are spaced out); it is still faster than having no pool.
+- `multiprocessing`'s `forkserver` start method fails: it needs Unix sockets,
+  which the seccomp profile blocks. The image's Python 3.11 defaults to `fork`;
+  Python 3.14 made `forkserver` the Linux default, so upgrading the image needs
+  this revisited.
 - Benchmarks are from one machine (Apple M4, Docker Desktop). A native Linux
   host avoids the VM hop and will differ.
 - Python only.

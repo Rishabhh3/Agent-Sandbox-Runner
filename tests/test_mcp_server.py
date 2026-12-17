@@ -44,6 +44,7 @@ def test_tool_is_discoverable_with_bounded_schema():
     assert tool.input_schema["required"] == ["code"]
     assert (props["timeout_s"]["minimum"], props["timeout_s"]["maximum"]) == (1, 30)
     assert (props["memory_mb"]["minimum"], props["memory_mb"]["maximum"]) == (64, 1024)
+    assert props["code"]["maxLength"] == 1_000_000
     assert set(tool.output_schema["properties"]) == {"stdout", "stderr", "exit_code", "timed_out", "truncated"}
     assert tool.annotations.open_world_hint is False
 
