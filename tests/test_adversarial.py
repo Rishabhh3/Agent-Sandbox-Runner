@@ -197,7 +197,7 @@ def test_parallel_flood_capped_by_max_concurrent_runs(monkeypatch):
     peak = current = 0
     lock = threading.Lock()
 
-    def fake_run(code, timeout_s, memory_mb):
+    def fake_run(code, timeout_s, memory_mb, clock):
         nonlocal peak, current
         with lock:
             current += 1

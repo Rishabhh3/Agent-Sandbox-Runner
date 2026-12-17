@@ -9,6 +9,10 @@ read-only root filesystem, a process-count limit, dropped Linux capabilities,
 a non-root user, and a hand-written seccomp allowlist of 114 syscalls (Docker's
 default allows 380). The container is destroyed when the run finishes.
 
+A fresh sandbox runs `print(1)` in **136 ms at p50 (208 ms p95)**, and the
+seccomp allowlist adds no measurable start-up cost, where Docker's default
+profile adds 17 ms ([benchmarks](#performance)).
+
 ## Containment
 
 | Attack                                 | Contained by                                     | Result                                  |
@@ -109,6 +113,51 @@ failures (Docker down, image not built, bad arguments) come back as tool errors.
 pytest tests/ -v
 ```
 
+## Performance
+
+Measured on an Apple M4 under Docker Desktop 29.1 (linuxkit 6.12 VM, aarch64).
+Full tables and raw samples are in [`bench/results/`](bench/results/).
+
+**Cold start**: 100 runs of `print(1)` per seccomp profile, interleaved in
+shuffled order so host drift hits every profile equally.
+
+| seccomp profile          | p50     | p95     |
+| ------------------------ | ------: | ------: |
+| this project (114 rules) | 136 ms  | 208 ms  |
+| Docker default (~380)    | 153 ms  | 206 ms  |
+| none (`unconfined`)      | 135 ms  | 182 ms  |
+
+Where the 136 ms goes:
+
+| stage    | p50   | share |                                                  |
+| -------- | ----: | ----: | ------------------------------------------------ |
+| `start`  | 51 ms | 38%   | namespaces, cgroups, seccomp install, tini        |
+| `create` | 39 ms | 29%   | Docker API call with the full container config    |
+| `wait`   | 19 ms | 14%   | the Python interpreter itself starts, runs, exits |
+| `remove` | 13 ms | 9%    |                                                   |
+| `logs`   | 12 ms | 9%    | two API calls, stdout and stderr                  |
+
+Python itself is 14% of the request; the other 86% is container lifecycle,
+so a pool of pre-started containers is the next lever, not interpreter tuning.
+
+**seccomp cost.** Two separate effects:
+
+- *Per container:* Docker's default profile adds 17 ms at p50 (bootstrap 95%
+  CI 11 to 22 ms), almost all in `start` (+12.5 ms), the stage where the
+  filter is compiled and installed. This project's 3 KB profile is
+  indistinguishable from no filter (CI −5 to +4 ms); Docker's is 13 KB.
+- *Per syscall:* measured inside the sandbox over 1M calls, any filter costs
+  about 22 ns per call, the same for both profiles: +18% on `getppid` (the
+  cheapest syscall there is), +4% on `stat`. A shorter allowlist does not make
+  each syscall cheaper; it makes the container start faster.
+
+Reproduce:
+
+```bash
+python bench/cold_start.py         # ~1 min
+python bench/syscall_overhead.py   # ~5 min
+```
+
 ## Configuration
 
 | Variable                 | Default | Meaning                                                                 |
@@ -126,7 +175,10 @@ When every slot is taken, a call waits up to 10s, then fails: HTTP returns
   glibc does not use; a binary that calls them directly gets `EPERM`.
 - The concurrency cap is per process: running several server processes
   multiplies it.
-- Cold start is ~200-400ms per request; there is no warm container pool.
+- Every request pays the full container lifecycle (136 ms p50); there is no
+  warm container pool.
+- Benchmarks are from one machine (Apple M4, Docker Desktop). A native Linux
+  host avoids the VM hop and will differ.
 - Python only.
 
 ## Seccomp profile

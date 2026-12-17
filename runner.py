@@ -10,6 +10,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -55,22 +56,49 @@ class Result:
     truncated: bool
 
 
-def run_code(code: str, timeout_s: int = 5, memory_mb: int = 256) -> Result:
+class _StageClock:
+    """Records seconds spent in each stage of a run into a caller-supplied dict."""
+
+    def __init__(self, stages: dict[str, float] | None):
+        self.stages = stages
+        self.t = time.perf_counter()
+
+    def lap(self, name: str) -> None:
+        now = time.perf_counter()
+        if self.stages is not None:
+            self.stages[name] = now - self.t
+        self.t = now
+
+
+def run_code(
+    code: str,
+    timeout_s: int = 5,
+    memory_mb: int = 256,
+    stages: dict[str, float] | None = None,
+) -> Result:
+    """Run `code` in a fresh sandbox.
+
+    If `stages` is given, it is filled with seconds per stage (queue, setup,
+    create, start, wait, logs, remove); used by bench/.
+    """
+    clock = _StageClock(stages)
     if not _slots.acquire(timeout=QUEUE_WAIT_S):
         raise SandboxBusy(
             f"all {MAX_CONCURRENT_RUNS} sandbox slots busy for {QUEUE_WAIT_S:g}s; retry later"
         )
+    clock.lap("queue")
     try:
-        return _run_in_container(code, timeout_s, memory_mb)
+        return _run_in_container(code, timeout_s, memory_mb, clock)
     finally:
         _slots.release()
 
 
-def _run_in_container(code: str, timeout_s: int, memory_mb: int) -> Result:
+def _run_in_container(code: str, timeout_s: int, memory_mb: int, clock: _StageClock) -> Result:
     # The code goes in a host temp dir which we bind-mount read-only.
     # Passing it as a command-line argument would break on long input.
     workdir = tempfile.mkdtemp(prefix="sandbox-")
     Path(workdir, "main.py").write_text(code)
+    clock.lap("setup")
 
     container = None
     try:
@@ -99,8 +127,10 @@ def _run_in_container(code: str, timeout_s: int, memory_mb: int) -> Result:
             # cap log size at the daemon so an output flood can't OOM the host
             log_config={"type": "json-file", "config": {"max-size": "1m"}},
         )
+        clock.lap("create")
 
         container.start()
+        clock.lap("start")
 
         timed_out = False
         try:
@@ -110,10 +140,12 @@ def _run_in_container(code: str, timeout_s: int, memory_mb: int) -> Result:
             timed_out = True
             exit_code = -1
             container.kill()
+        clock.lap("wait")
 
         stdout = container.logs(stdout=True, stderr=False)
         stderr = container.logs(stdout=False, stderr=True)
         truncated = len(stdout) > MAX_OUTPUT_BYTES or len(stderr) > MAX_OUTPUT_BYTES
+        clock.lap("logs")
 
         return Result(
             stdout=stdout[:MAX_OUTPUT_BYTES].decode("utf-8", "replace"),
@@ -127,3 +159,4 @@ def _run_in_container(code: str, timeout_s: int, memory_mb: int) -> Result:
         if container is not None:
             container.remove(force=True)
         shutil.rmtree(workdir, ignore_errors=True)
+        clock.lap("remove")
