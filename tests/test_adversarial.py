@@ -223,6 +223,34 @@ print("ok", out.strip())
     assert r.stdout.strip() == "ok 42"
 
 
+def test_file_and_process_apis_work():
+    """Sanity check: common os-level calls work on both architectures.
+
+    On x86_64, glibc implements several of these with legacy syscalls (unlink,
+    mkdir, rename, ...) rather than their *at forms, so an aarch64-only trace
+    misses them. CI runs this on both.
+    """
+    code = """
+import os, select, signal, multiprocessing as mp
+os.chdir("/tmp")
+os.mkdir("d"); os.rename("d", "e")
+with open("e/f", "w") as f: f.write("x")
+os.symlink("e/f", "l"); assert os.readlink("l") == "e/f"
+os.chmod("e/f", 0o600); assert os.access("e/f", os.R_OK)
+os.stat("e/f"); os.lstat("l"); os.utime("e/f")
+os.link("e/f", "h"); os.unlink("h"); os.unlink("l"); os.unlink("e/f"); os.rmdir("e")
+r, w = os.pipe(); os.dup2(w, 9); os.write(9, b"y"); select.select([r], [], [], 1); assert os.read(r, 1) == b"y"
+pid = os.fork()
+if pid == 0: os._exit(7)
+assert os.WEXITSTATUS(os.waitpid(pid, 0)[1]) == 7
+q = mp.Queue(); p = mp.Process(target=q.put, args=(42,)); p.start(); assert q.get(timeout=5) == 42; p.join()
+print("ok")
+"""
+    r = run_code(code, timeout_s=20)
+    assert r.exit_code == 0, r.stderr
+    assert r.stdout.strip() == "ok"
+
+
 # --- host-wide concurrency cap ----------------------------------------------
 
 def test_parallel_flood_capped_by_max_concurrent_runs(monkeypatch):
